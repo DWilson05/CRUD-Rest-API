@@ -11,9 +11,16 @@ from azure.core.exceptions import ResourceModifiedError, ResourceNotFoundError
 from azure.data.tables import TableClient, UpdateMode
 from azure.identity import DefaultAzureCredential
 from azure.keyvault.secrets import SecretClient
+from azure.monitor.opentelemetry import configure_azure_monitor
 
 # Initialize the Azure Function App with anonymous HTTP authentication
 app = func.FunctionApp(http_auth_level=func.AuthLevel.ANONYMOUS)
+
+event_logger = logging.getLogger("burger.events")
+event_logger.setLevel(logging.INFO)
+
+if os.getenv("APPLICATIONINSIGHTS_CONNECTION_STRING"):
+    configure_azure_monitor(logger_name="burger.events")
 
 BURGER_PARTITION = "burgers"
 
@@ -206,6 +213,14 @@ def validate_burgers(req: func.HttpRequest) -> func.HttpResponse:
             )
 
         updated_count += 1
+
+    event_logger.info(
+    "Burger validation completed",
+    extra={
+        "microsoft.custom_event.name": "ValidationCompleted",
+        "updatedCount": updated_count,
+    },
+    )
 
     return make_response(
         {
