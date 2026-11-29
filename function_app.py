@@ -5,23 +5,35 @@ import functools
 import hmac
 import azure.functions as func
 import logging
+from azure.core import MatchConditions
+from azure.core.exceptions import ResourceModifiedError, ResourceNotFoundError
+from azure.data.tables import TableClient, UpdateMode
 from azure.identity import DefaultAzureCredential
 from azure.keyvault.secrets import SecretClient
 
 # Initialize the Azure Function App with anonymous HTTP authentication
 app = func.FunctionApp(http_auth_level=func.AuthLevel.ANONYMOUS)
 
-# In-memory database for burgers
-burgers_db = {
-    "1": {
-        "id": "1",
-        "name": "The Truffle Bacon Beast",
-        "category": "Beef",
-        "price": 14.99,
-        "ingredients": ["Wagyu Beef", "Black Truffle Mayo", "Crispy Bacon", "Gruyere"],
-        "isSpicy": False
+BURGER_PARTITION = "burgers"
+
+@functools.lru_cache(maxsize=1)
+def get_burgers_table():
+    return TableClient(
+        endpoint=os.environ["BURGERS_TABLE_ENDPOINT"],
+        table_name=os.environ["BURGERS_TABLE_NAME"],
+        credential=DefaultAzureCredential(),
+    )
+
+
+def to_burger(entity):
+    return {
+        "id": entity["RowKey"],
+        "name": entity["name"],
+        "category": entity["category"],
+        "price": entity["price"],
+        "ingredients": json.loads(entity["ingredients"]),
+        "isSpicy": entity["isSpicy"],
     }
-}
 
 # Helper function to create HTTP responses with JSON content
 def make_response(body, status_code=200):
@@ -75,68 +87,75 @@ def authorize_request(req: func.HttpRequest) -> bool:
 @app.route(route="burgers", methods=["GET", "POST", "PUT", "DELETE"])
 @handle_exceptions
 def manage_burgers(req: func.HttpRequest) -> func.HttpResponse:
-    logging.info('Burger Shop API processing request.')
-
     if not authorize_request(req):
-        return make_response({"error": "Unauthorized: Missing or invalid API key in 'x-api-key' header."}, 401)
+        return make_response(
+            {"error": "Unauthorized: Missing or invalid API key in 'x-api-key' header."},
+            401,
+        )
 
+    table = get_burgers_table()
     method = req.method
     burger_id = req.params.get("id")
 
-    if method == "GET":
-        if burger_id:
-            burger = burgers_db.get(burger_id)
-            if burger is None:
-                return make_response({"error": "Not Found: Burger ID does not exist."}, 404)
-            return make_response(burger, 200)
-        return make_response(list(burgers_db.values()), 200)
+    if method == "POST":
+        body = req.get_json()
+        if not isinstance(body, dict) or "name" not in body or "price" not in body:
+            return make_response({"error": "'name' and 'price' are required."}, 400)
 
-    elif method == "POST":
-        req_body = req.get_json()
-        
-        if not req_body or "name" not in req_body or "price" not in req_body:
-            return make_response({"error": "Bad Request: 'name' and 'price' are required fields."}, 400)
-
-        new_id = str(uuid.uuid4())
-        new_burger = {
-            "id": new_id,
-            "name": req_body.get("name"),
-            "category": req_body.get("category", "Classic"),
-            "price": float(req_body.get("price")),
-            "ingredients": req_body.get("ingredients", []),
-            "isSpicy": req_body.get("isSpicy", False)
+        entity = {
+            "PartitionKey": BURGER_PARTITION,
+            "RowKey": str(uuid.uuid4()),
+            "name": body["name"],
+            "category": body.get("category", "Classic"),
+            "price": float(body["price"]),
+            "ingredients": json.dumps(body.get("ingredients", [])),
+            "isSpicy": body.get("isSpicy", False),
         }
-        
-        burgers_db[new_id] = new_burger
-        return make_response(new_burger, 201)
+        table.create_entity(entity)
+        return make_response(to_burger(entity), 201)
 
-    elif method == "PUT":
-        if not burger_id:
-            return make_response({"error": "Bad Request: Missing 'id' query parameter (e.g., /api/burgers?id=1)."}, 400)
-        
-        if burger_id not in burgers_db:
-            return make_response({"error": "Not Found: Burger ID does not exist."}, 404)
+    if method == "GET" and not burger_id:
+        entities = table.query_entities(
+            query_filter="PartitionKey eq @partition",
+            parameters={"partition": BURGER_PARTITION},
+        )
+        return make_response([to_burger(entity) for entity in entities])
 
-        req_body = req.get_json()
-        existing = burgers_db[burger_id]
-        
-        existing["name"] = req_body.get("name", existing["name"])
-        existing["category"] = req_body.get("category", existing["category"])
-        existing["price"] = float(req_body.get("price", existing["price"]))
-        existing["ingredients"] = req_body.get("ingredients", existing["ingredients"])
-        existing["isSpicy"] = req_body.get("isSpicy", existing["isSpicy"])
+    if not burger_id:
+        return make_response({"error": "Missing 'id' query parameter."}, 400)
 
-        burgers_db[burger_id] = existing
-        return make_response(existing, 200)
+    try:
+        entity = table.get_entity(BURGER_PARTITION, burger_id)
+        if method == "GET":
+            return make_response(to_burger(entity))
 
-    elif method == "DELETE":
-        if not burger_id:
-            return make_response({"error": "Bad Request: Missing 'id' query parameter for deletion."}, 400)
-        
-        if burger_id not in burgers_db:
-            return make_response({"error": "Not Found: Burger ID does not exist."}, 404)
+        version = {
+            "etag": entity.metadata["etag"],
+            "match_condition": MatchConditions.IfNotModified,
+        }
 
-        deleted_burger = burgers_db.pop(burger_id)
-        return make_response({"message": "Burger successfully deleted", "burger": deleted_burger}, 200)
+        if method == "PUT":
+            body = req.get_json()
+            if not isinstance(body, dict):
+                return make_response({"error": "Expected a JSON object."}, 400)
 
-    return make_response("Method not allowed", 405)
+            for field in ("name", "category", "isSpicy"):
+                if field in body:
+                    entity[field] = body[field]
+            if "price" in body:
+                entity["price"] = float(body["price"])
+            if "ingredients" in body:
+                entity["ingredients"] = json.dumps(body["ingredients"])
+
+            table.update_entity(entity, mode=UpdateMode.MERGE, **version)
+            return make_response(to_burger(entity))
+
+        deleted_burger = to_burger(entity)
+        table.delete_entity(BURGER_PARTITION, burger_id, **version)
+        return make_response(
+            {"message": "Burger successfully deleted", "burger": deleted_burger}
+        )
+    except ResourceNotFoundError:
+        return make_response({"error": "Burger ID does not exist."}, 404)
+    except ResourceModifiedError:
+        return make_response({"error": "Burger changed. Fetch it and retry."}, 409)
