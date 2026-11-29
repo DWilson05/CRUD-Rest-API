@@ -5,6 +5,7 @@ import functools
 import hmac
 import azure.functions as func
 import logging
+from datetime import datetime, timezone
 from azure.core import MatchConditions
 from azure.core.exceptions import ResourceModifiedError, ResourceNotFoundError
 from azure.data.tables import TableClient, UpdateMode
@@ -33,6 +34,7 @@ def to_burger(entity):
         "price": entity["price"],
         "ingredients": json.loads(entity["ingredients"]),
         "isSpicy": entity["isSpicy"],
+        "needsReview": entity.get("needsReview", False),
     }
 
 # Helper function to create HTTP responses with JSON content
@@ -159,3 +161,56 @@ def manage_burgers(req: func.HttpRequest) -> func.HttpResponse:
         return make_response({"error": "Burger ID does not exist."}, 404)
     except ResourceModifiedError:
         return make_response({"error": "Burger changed. Fetch it and retry."}, 409)
+
+@app.route(route="burgers/validate", methods=["PATCH"])
+@handle_exceptions
+def validate_burgers(req: func.HttpRequest) -> func.HttpResponse:
+    if not authorize_request(req):
+        return make_response(
+            {"error": "Missing or invalid API key in 'x-api-key' header."},
+            401,
+        )
+
+    table = get_burgers_table()
+    entities = table.query_entities(
+        query_filter="PartitionKey eq @partition",
+        parameters={"partition": BURGER_PARTITION},
+    )
+    updated_count = 0
+
+    for entity in entities:
+        ingredients = json.loads(entity.get("ingredients", "[]"))
+        needs_review = not ingredients
+
+        if entity.get("needsReview", False) == needs_review:
+            continue
+
+        try:
+            table.update_entity(
+                {
+                    "PartitionKey": entity["PartitionKey"],
+                    "RowKey": entity["RowKey"],
+                    "needsReview": needs_review,
+                },
+                mode=UpdateMode.MERGE,
+                etag=entity.metadata["etag"],
+                match_condition=MatchConditions.IfNotModified,
+            )
+        except (ResourceModifiedError, ResourceNotFoundError):
+            return make_response(
+                {
+                    "error": "A burger changed during validation. Run validation again.",
+                    "updatedCount": updated_count,
+                },
+                409,
+            )
+
+        updated_count += 1
+
+    return make_response(
+        {
+            "updatedCount": updated_count,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        },
+        200,
+    )
