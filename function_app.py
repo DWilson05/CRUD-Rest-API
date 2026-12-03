@@ -1,3 +1,4 @@
+import sys
 import json
 import uuid
 import os
@@ -54,18 +55,55 @@ def make_response(body, status_code=200):
         mimetype="application/json"
     )
 
-# Decorator to handle exceptions and return appropriate HTTP responses
+class InvalidBurger(ValueError):
+    pass
+
+
+def validated_fields(req, creating=False):
+    try:
+        body = req.get_json()
+    except ValueError as exc:
+        raise InvalidBurger("Malformed JSON.") from exc
+    if not isinstance(body, dict) or not body:
+        raise InvalidBurger("Expected a nonempty JSON object.")
+    fields = body.copy()
+    allowed = {"name", "category", "price", "ingredients", "isSpicy"}
+    if fields.keys() - allowed:
+        raise InvalidBurger("Unknown fields: " + ", ".join(sorted(fields.keys() - allowed)))
+    if creating and not {"name", "price"} <= fields.keys():
+        raise InvalidBurger("'name' and 'price' are required.")
+    for key in ("name", "category"):
+        if key in fields and (not isinstance(fields[key], str) or not fields[key].strip()):
+            raise InvalidBurger(f"'{key}' must be a nonempty string.")
+    if "price" in fields:
+        price = fields["price"]
+        if type(price) not in (int, float) or not 0 < price <= sys.float_info.max:
+            raise InvalidBurger("'price' must be a finite positive JSON number.")
+        fields["price"] = float(price)
+    if "isSpicy" in fields and not isinstance(fields["isSpicy"], bool):
+        raise InvalidBurger("'isSpicy' must be true or false.")
+    if "ingredients" in fields:
+        items = fields["ingredients"]
+        if not isinstance(items, list) or any(not isinstance(x, str) or not x.strip() for x in items):
+            raise InvalidBurger("'ingredients' must be an array of nonempty strings.")
+        fields["ingredients"] = json.dumps(items)
+    return fields
+
+
 def handle_exceptions(func_to_wrap):
     @functools.wraps(func_to_wrap)
-    def wrapper(*args, **kwargs):
+    def wrapper(req):
+        context = {"http_method": req.method, "operation": func_to_wrap.__name__}
         try:
-            return func_to_wrap(*args, **kwargs)
-        except ValueError:
-            logging.warning("Bad request payload error.")
-            return make_response({"error": "Bad Request: Malformed or invalid JSON payload."}, 400)
+            response = func_to_wrap(req)
+        except InvalidBurger as exc:
+            response = make_response({"error": str(exc)}, 400)
         except Exception:
-            logging.exception("Internal server error.")
+            event_logger.exception("Burger operation failed", extra={**context, "status_code": 500})
             return make_response({"error": "Internal Server Error."}, 500)
+        if response.status_code >= 400:
+            event_logger.warning("Burger request rejected", extra={**context, "status_code": response.status_code})
+        return response
     return wrapper
 
 # Authorizing requests using an API key stored in Azure Key Vault
@@ -107,30 +145,26 @@ def manage_burgers(req: func.HttpRequest) -> func.HttpResponse:
     burger_id = req.params.get("id")
 
     if method == "POST":
-        body = req.get_json()
-        if not isinstance(body, dict) or "name" not in body or "price" not in body:
-            return make_response({"error": "'name' and 'price' are required."}, 400)
-
+        fields = validated_fields(req, creating=True)
         entity = {
             "PartitionKey": BURGER_PARTITION,
             "RowKey": str(uuid.uuid4()),
-            "name": body["name"],
-            "category": body.get("category", "Classic"),
-            "price": float(body["price"]),
-            "ingredients": json.dumps(body.get("ingredients", [])),
-            "isSpicy": body.get("isSpicy", False),
+            "category": "Classic",
+            "ingredients": "[]",
+            "isSpicy": False,
+            **fields,
         }
         table.create_entity(entity)
         return make_response(to_burger(entity), 201)
 
-    if method == "GET" and not burger_id:
+    if method == "GET" and burger_id is None:
         entities = table.query_entities(
             query_filter="PartitionKey eq @partition",
             parameters={"partition": BURGER_PARTITION},
         )
         return make_response([to_burger(entity) for entity in entities])
 
-    if not burger_id:
+    if not burger_id or not burger_id.strip():
         return make_response({"error": "Missing 'id' query parameter."}, 400)
 
     try:
@@ -144,20 +178,10 @@ def manage_burgers(req: func.HttpRequest) -> func.HttpResponse:
         }
 
         if method == "PUT":
-            body = req.get_json()
-            if not isinstance(body, dict):
-                return make_response({"error": "Expected a JSON object."}, 400)
-
-            for field in ("name", "category", "isSpicy"):
-                if field in body:
-                    entity[field] = body[field]
-            if "price" in body:
-                entity["price"] = float(body["price"])
-            if "ingredients" in body:
-                entity["ingredients"] = json.dumps(body["ingredients"])
-
-            table.update_entity(entity, mode=UpdateMode.MERGE, **version)
-            return make_response(to_burger(entity))
+            candidate = dict(entity)
+            candidate.update(validated_fields(req))
+            table.update_entity(candidate, mode=UpdateMode.MERGE, **version)
+            return make_response(to_burger(candidate))
 
         deleted_burger = to_burger(entity)
         table.delete_entity(BURGER_PARTITION, burger_id, **version)
